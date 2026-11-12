@@ -7,15 +7,14 @@ import de.umg.minai.cqlonomop.commandline.CqlOptions;
 import de.umg.minai.cqlonomop.commandline.DatabaseOptions;
 import de.umg.minai.cqlonomop.commandline.DefaultValueProvider;
 import de.umg.minai.cqlonomop.engine.CQLonOMOPEngine;
-import de.umg.minai.cqlonomop.engine.CodeSystems;
 import de.umg.minai.cqlonomop.engine.Configuration;
 import de.umg.minai.cqlonomop.engine.OMOPDataProvider;
 import de.umg.minai.cqlonomop.terminal.DefaultTheme;
 import de.umg.minai.cqlonomop.terminal.ErrorPresenter;
 import de.umg.minai.cqlonomop.terminal.SourcePresenter;
 import de.umg.minai.cqlonomop.terminal.Theme;
-import org.hl7.elm.r1.CodeDef;
-import org.hl7.elm.r1.IncludeDef;
+import de.umg.minai.cqlonomop.terminology.model.Definition;
+import de.umg.minai.cqlonomop.terminology.model.SourceLocation;
 import org.hl7.elm.r1.Library;
 import org.hl7.elm.r1.VersionedIdentifier;
 import org.jline.terminal.Terminal;
@@ -70,10 +69,8 @@ public class Terminology implements Callable<Integer> {
 
     private record CodeSystemKey(String libraryName, String name) {}
 
-    private record SourceLocation(String library, int startLine, int startColumn, int endLine, int endColumn) {}
-
     // TODO(moringenj): store name and source location?
-    private record Code(String code, String system, boolean hierarchical, SourceLocation sourceLocation) {}
+    private record Code(String code, String system, boolean hierarchical, Set<SourceLocation> sourceLocations, Set<String> usingLibraries) {}
 
     @JsonAutoDetect
     private record ConceptInfo(
@@ -81,7 +78,7 @@ public class Terminology implements Callable<Integer> {
             String name,
             String domain,
             boolean withDescendants,
-            SourceLocation sourceLocation,
+            Set<SourceLocation> sourceLocations,
             Set<String> usingLibraries
     ) {}
 
@@ -117,27 +114,32 @@ public class Terminology implements Callable<Integer> {
         try {
             // Load the libraries specified on the commandline with dependencies and collect the dependency-closure
             // for processing.
-            final var allLibraries = new HashSet<Library>();
-            final var transitiveIncludedBy = new HashMap<String, List<String>>();
+            final var rootLibraries = new ArrayList<Library>();
+            final var allLibraries = new HashMap<String, Library>();
             for (final var library : libraries) {
                 final var newLibraries = engine.prepareLibrary(new VersionedIdentifier().withId(library));
                 newLibraries.forEach(l -> {
                     final var name = l.getIdentifier().getId();
-                    transitiveIncludedBy
-                            .computeIfAbsent(name, ignored -> new ArrayList<>())
-                            .add(library);
+                    if (name.equals(library)) {
+                        rootLibraries.add(l);
+                    }
+                    if (!allLibraries.containsKey(name)) {
+                        allLibraries.put(name, l);
+                    }
                 });
-                allLibraries.addAll(newLibraries);
             }
             // Collect the terminology, possibly using the database to resolve "hierarchical" concept references and
             // adding more information to concepts.
             Collection<ConceptInfo> conceptInfos =
                     engine.getSessionFactory() != null
                             ? engine.withEngineSession(session -> collectTerminology(session,
+                            rootLibraries,
                             allLibraries,
-                            transitiveIncludedBy,
                             resolveConcepts))
-                            : collectTerminology(null, allLibraries, transitiveIncludedBy, resolveConcepts);
+                            : collectTerminology(null,
+                            rootLibraries,
+                            allLibraries,
+                            resolveConcepts);
             // Output collected concept info as JSON.
             final var objectMapper = new ObjectMapper()
                 .enable(SerializationFeature.INDENT_OUTPUT);
@@ -154,11 +156,49 @@ public class Terminology implements Callable<Integer> {
     }
 
     private Collection<ConceptInfo> collectTerminology(final CQLonOMOPEngine.EngineSession session,
-                                                       final Collection<Library> libraries,
-                                                       final Map<String, List<String>> transitiveIncludedBy,
+                                                       final Collection<Library> rootLibraries,
+                                                       final Map<String, Library> allLibraries,
                                                        boolean resolveConcepts) {
         if (resolveConcepts && session == null) {
             throw new RuntimeException("Was asked to resolve OMOP concepts but a database connection is not available.");
+        }
+
+        final var dependencyGraph = new DependencyGraph();
+        dependencyGraph.processLibraries(rootLibraries, allLibraries);
+        final var roots = dependencyGraph.roots();
+        final var usedCodes = dependencyGraph.usedCodes();
+        final var codes = new ArrayList<Code>();
+        // For each code, go through all uses of that code and trace the references to that use back to a "root"
+        // definition in a "root" library.
+        // Each use of the code contributes a source location (that is, the code is defined with CQL terminology
+        // operators at that location).
+        // Each "root" definition in a "root" library contributes an element to the list of libraries which use the
+        // code.
+        for (var usedCode : usedCodes.entrySet()) {
+            final var code = usedCode.getValue().code();
+            final var sourceLocations = new HashSet<SourceLocation>();
+            final var usingLibraries = new HashSet<String>();
+            for (var codeReference : usedCode.getValue().referencedBy()) {
+                final var codeDefinition = codeReference.from();
+                if (codeDefinition.sourceLocation() != null) {
+                    sourceLocations.add(codeDefinition.sourceLocation());
+                }
+                final var worklist = new ArrayDeque<>(List.of(codeReference));
+                final var seen = new HashSet<Definition>();
+                while (!worklist.isEmpty()) {
+                    final var reference = worklist.pop();
+                    final var definition = reference.from();
+                    if (!seen.contains(definition)) {
+                        seen.add(definition);
+                        if (roots.contains(definition)) {
+                            usingLibraries.add(definition.name().library());
+                        } else {
+                            worklist.addAll(definition.referencedBy());
+                        }
+                    }
+                }
+            }
+            codes.add(new Code(code.code(), code.system(), code.hierarchical(), sourceLocations, usingLibraries));
         }
 
         // If we have a database connection, get the OMOP data provider so that we can perform retrieve operations.
@@ -167,67 +207,13 @@ public class Terminology implements Callable<Integer> {
             .filter(provider -> provider instanceof OMOPDataProvider)
             .findFirst().orElseThrow()
             : null;
-        // Step 1: collect the code systems used in all libraries. This information is required to resolve code system
-        // references within code definition.
-        final var codeSystems = new HashMap<CodeSystemKey, String>();
-        for (final var library : libraries) {
-            final var codeSystemDefs = library.getCodeSystems();
-            if (codeSystemDefs != null) {
-                for (final var codeSystem : codeSystemDefs.getDef()) {
-                    final var key = new CodeSystemKey(library.getIdentifier().getId(), codeSystem.getName());
-                    codeSystems.put(key, codeSystem.getId());
-                }
-            }
-        }
-        // Step 2: Look for code definitions in the collected libraries. This analysis considers only the form
-        //   code NAME: CODE from [LIBRARY.]CODESYSTEM
-        // of code definitions. Code literals of the form
-        //   Code{code: CODE, system: SYSTEM}
-        // are not considered.
-        final var codes = new HashMap<Code, HashSet<String>>();
-        for (final var library : libraries) {
-            final var includes = library.getIncludes();
-            final var codeDefs = library.getCodes();
-            if (codeDefs != null) {
-                for (final var codeDef : codeDefs.getDef()) {
-                    // Resolve the codesystem reference of the code definition into a CodeSystemId instance with a
-                    // library name and a codesystem name.
-                    final var codeSystemReference = codeDef.getCodeSystem();
-                    final var codeSystemLibrary = codeSystemReference.getLibraryName();
-                    final var key = new CodeSystemKey(
-                            codeSystemLibrary != null
-                                    ? includes.getDef().stream()
-                                    .filter(includeDef -> includeDef.getLocalIdentifier().equals(codeSystemLibrary))
-                                    .findFirst()
-                                    .map(IncludeDef::getPath)
-                                    .orElse(null)
-                                    : library.getIdentifier().getId(),
-                            codeSystemReference.getName());
-                    // Look up the codesystem id based on the key and determine whether the codesystem is the OMOP
-                    // standard vocabulary. In that case, the "code" part of defined codes is the OMOP concept id.
-                    // Collect all OMOP concept ids and remember for each which library (or libraries) defined it.
-                    final var omopCodeSystemURLAndHierarchical= getOMOPCodeSystemURL(key, codeSystems);
-                    if (omopCodeSystemURLAndHierarchical != null) {
-                        final var definingLibraryName = library.getIdentifier().getId();
-                        final var sourceLocation = getSourceLocation(definingLibraryName, codeDef);
-                        final var code = new Code(codeDef.getId(),
-                                omopCodeSystemURLAndHierarchical.url(),
-                                omopCodeSystemURLAndHierarchical.hierarchical(),
-                                sourceLocation);
-                        codes.computeIfAbsent(code, ignored -> new HashSet<>())
-                                .addAll(transitiveIncludedBy.get(definingLibraryName));
-                    }
-                }
-            }
-        }
-        // Step 3: If a database connection is available, augment the collected OMOP concept ids with the concept
-        // name, domain name and possibly other information. Otherwise, those fields will be empty.
+
+        // If a database connection is available, augment the collected OMOP concept ids with the concept name,
+        // domain name and possibly other information. Otherwise, those fields will be empty.
         final var conceptInfos = new HashMap<String, ConceptInfo>();
-        for (final var entry : codes.entrySet()) {
-            final var code = entry.getKey();
+        for (final var code : codes) {
             final var id = code.code();
-            final var usingLibraries = entry.getValue();
-            final var iterator = dataProvider != null
+            final var iterator = ((dataProvider != null) && (code.system() != null))
                 ? fetchConcepts(dataProvider, List.of(code), resolveConcepts).iterator()
                 : null;
             // For custom concepts, the lookup will produce no results. Use the concept as-is in that case.
@@ -239,13 +225,13 @@ public class Terminology implements Callable<Integer> {
                     if (!conceptInfos.containsKey(idString)) {
                         final var domain = dataProvider.resolvePath(concept, "domain");
                         final var name = (String) dataProvider.resolvePath(concept, "conceptName");
-                        final var domainName= (String) dataProvider.resolvePath(domain, "domainName");
+                        final var domainName = (String) dataProvider.resolvePath(domain, "domainName");
                         conceptInfos.put(idString, new ConceptInfo(idString,
                                 name,
                                 domainName,
                                 resolveConcepts ? false : code.hierarchical(),
-                                code.sourceLocation(),
-                                usingLibraries));
+                                code.sourceLocations(),
+                                code.usingLibraries()));
                     }
                 }
                 assert(conceptInfos.containsKey(id));
@@ -254,45 +240,11 @@ public class Terminology implements Callable<Integer> {
                         null,
                         null,
                         code.hierarchical(),
-                        code.sourceLocation(),
-                        usingLibraries));
+                        code.sourceLocations(),
+                        code.usingLibraries()));
             }
         }
         return conceptInfos.values();
-    }
-
-    /*
-     * Check whether key designates the OMOP Standard Vocabulary code system and whether key indicates hierarchical
-     * processing.
-     *
-     * Return null if key does not designate the OMOP Standard Vocabulary, otherwise return two values: 1) A URL
-     * which designates the OMOP Standard Vocabulary code system 2) a Boolean which indicates whether hierarchical
-     * processing should be performed.
-     */
-    private CodeSystemNormalizationResult getOMOPCodeSystemURL(final CodeSystemKey key, final Map<CodeSystemKey, String> codeSystems) {
-        // We got through this lookup process to achieve the following normalization of the "withDescendants" flag:
-        //
-        // Case 1
-        //   "OMOPSV Hierarchy" -> "https://fhir-terminology.ohdsi.org?hierarchical" via codeSystems.get()
-        //   "https://fhir-terminology.ohdsi.org?hierarchical" -> <null, true>       via CodeSystems.resolveCodeSystem()
-        //   <null, true> -> <"https://fhir-terminology.ohdsi.org", true>
-        //
-        // Case 2
-        //   "OMOPSV"                             -> "https://fhir-terminology.ohdsi.org"          via codeSystems.get()
-        //   "https://fhir-terminology.ohdsi.org" -> <null, false>                                 via CodeSystems.resolveCodeSystem()
-        //   <null, false>                        -> <"https://fhir-terminology.ohdsi.org", false>
-        //
-        // Case 3
-        //   "LOINC"            -> "http://loinc.org" via codeSystems.get()
-        //   "http://loinc.org" -> <"LOINC", false>   via Codesystems.resolveCodeSystem()
-        //   <"LOINC", false>   -> null
-        final var codeSystemURL = codeSystems.get(key);
-        final var resolved = CodeSystems.resolveCodeSystem(codeSystemURL);
-        if (resolved.id() == null) { // null means OMOP Standard Vocabulary
-            return new CodeSystemNormalizationResult(CodeSystems.OMOP_CODESYSTEM_URI, resolved.hierarchical());
-        } else {
-            return null;
-        }
     }
 
     private Iterable<Object> fetchConcepts(final DataProvider dataProvider, final Collection<Code> codes, boolean resolve) {
@@ -313,19 +265,6 @@ public class Terminology implements Callable<Integer> {
                 null,
                 null,
                 null);
-    }
-
-    private SourceLocation getSourceLocation(final String definingLibrary, final CodeDef codeDef) {
-        if (!codeDef.getTrackbacks().isEmpty()) {
-            final var trackback = codeDef.getTrackbacks().get(0);
-            return new SourceLocation(definingLibrary,
-                    trackback.getStartLine(),
-                    trackback.getStartChar(),
-                    trackback.getEndLine(),
-                    trackback.getEndChar());
-        } else {
-            return null;
-        }
     }
 
 }
