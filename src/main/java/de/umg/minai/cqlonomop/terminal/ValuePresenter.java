@@ -9,6 +9,7 @@ import java.lang.reflect.Method;
 import java.math.BigDecimal;
 import java.util.*;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 public class ValuePresenter extends AbstractPresenter {
@@ -131,10 +132,13 @@ public class ValuePresenter extends AbstractPresenter {
         }
     }
 
+    private final Pattern HIBERNATE_PROXY_SUFFIX = Pattern.compile("\\$HibernateProxy.*$");
+
     private String typeString(final Class<?> clazz) {
         final var packageName = clazz.getPackageName();
         if (packageName.contains("OMOP")) {
-            return clazz.getCanonicalName();
+            final var fullName = clazz.getCanonicalName();
+            return HIBERNATE_PROXY_SUFFIX.matcher(fullName).replaceAll("");
         } else if (packageName.equals("org.opencds.cqf.cql.engine.runtime")) {
             return String.format("System.%s", clazz.getSimpleName());
         } else {
